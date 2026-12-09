@@ -561,7 +561,11 @@ async def _continue(device, reading="", sid="", offline=None):
     await asyncio.to_thread(library.refresh)
     old = library_stream.ENDED.get(sid) or library_stream.SESSIONS.get(sid) if sid else None
     old = old or _device_last_session(device)
-    if old is not None:
+    # 閱讀畫面開著某本書：就念那本（使用者要「看著文字聽」）；書庫對不到唯一一本才退回最近念的
+    opened = _candidates(library, reading) if reading else []
+    if len(opened) == 1:
+        book = opened[0]
+    elif old is not None:
         book = library.book(old.book["book_id"])
     else:
         rec = await asyncio.to_thread(reader.STORE.latest)

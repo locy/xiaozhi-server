@@ -655,3 +655,9 @@ async def test_continue_by_key_v6(runtime, monkeypatch):
     await p._continue("dev-9")
     await asyncio.sleep(0)
     assert waiting.cancelled()
+    # 沒有串流、也沒有進度，但閱讀畫面開著書庫裡的書：念那本並跟讀（使用者要看著文字聽）
+    monkeypatch.setattr(p, "_device_last_session", lambda d: None)
+    monkeypatch.setattr(mx.STORE, "latest", lambda: None)
+    assert await p._continue("dev-8", "") is None
+    picked, show = await p._continue("dev-8", lib.to_trad(book["title"]))
+    assert picked.book["book_id"] == book["id"] and show
