@@ -24,6 +24,7 @@ POLL_SECONDS = 0.2
 STREAM_START_IDLE = 1.0       # 本輪回覆念完、安靜這麼久才叫裝置開串流
 STREAM_RESUME_IDLE = 3.0      # 被對話搶占後，對話結束且安靜這麼久就自動接續（同 WS 朗讀 AUTO_RESUME_IDLE_SECONDS）
 STREAM_RESUME_MAX_WAIT = 180.0
+STREAM_STRICT_WAIT = 8.0      # 嚴格安靜條件最多等這麼久，之後改寬鬆條件
 STREAM_CONN_WAIT = 20.0       # 搶占後等裝置的對話連線出現
 AUTO_RESUME_WINDOW = 120.0    # 同一章在這段時間內最多自動接續一次，避免「搶占→接續→搶占」循環（2026-12-09 實機 7 次）
 _AUTO_RESUMED: dict = {}      # 裝置 key →（書 id, 章序號, monotonic 時間）最近一次自動接續
@@ -183,22 +184,25 @@ def _dialogue(conn):
     return getattr(getattr(conn, "dialogue", None), "dialogue", [])
 
 
-def _quiet(conn):
-    """這輪對話結束：沒在念、沒在收音、TTS 佇列空，而且 LLM 已回覆（最後一則不是使用者的話）。"""
+def _quiet(conn, loose=False):
+    """這輪對話結束：沒在念、沒在收音、TTS 佇列空，而且 LLM 已回覆（最後一則不是使用者的話）。
+    loose：不看收音旗標。裝置停在百問頁 hold-through 聆聽時 asr_audio／have_voice 可能一直有值，
+    嚴格條件永遠等不到（2026-12-10 實機：說完「開始念第十二章」後沒開串流）。"""
     dialogue = _dialogue(conn)
-    busy = conn.client_is_speaking or conn.client_have_voice or getattr(conn, "asr_audio", None) \
-        or (dialogue and dialogue[-1].role == "user")
+    busy = conn.client_is_speaking or (dialogue and dialogue[-1].role == "user")
+    if not loose:
+        busy = busy or conn.client_have_voice or getattr(conn, "asr_audio", None)
     return not busy and reader._playback_idle(conn)
 
 
-async def _wait_quiet(conn, seconds, turn=None):
+async def _wait_quiet(conn, seconds, turn=None, loose=False):
     """連續安靜 seconds 秒回 True；連線關了、或指定 turn 而使用者又開了新一輪就回 False。"""
     since = None
     while True:
         await asyncio.sleep(POLL_SECONDS)
         if reader._closed(conn) or (turn is not None and conn.sentence_id != turn):
             return False
-        if not _quiet(conn):
+        if not _quiet(conn, loose):
             since = None
             continue
         since = since if since is not None else time.monotonic()
@@ -282,11 +286,21 @@ async def _start_after_turn(conn, session, source, show=False):
         session.opts["show"] = await _sync_screen(conn, session.library, source.book, session.chapter_index)
         if session.opts["show"]:
             session.opts["selected_on"] = id(conn)
+    log = conn.logger.bind(tag=__name__)
+    turn = conn.sentence_id
     try:
-        quiet = await asyncio.wait_for(_wait_quiet(conn, STREAM_START_IDLE, conn.sentence_id), STREAM_RESUME_MAX_WAIT)
+        quiet = await asyncio.wait_for(_wait_quiet(conn, STREAM_START_IDLE, turn), STREAM_STRICT_WAIT)
     except asyncio.TimeoutError:
-        quiet = False
+        # 確認語早就念完、使用者也沒開新一輪，只是收音旗標一直亮：改用寬鬆條件，不要讓串流永遠不開
+        log.warning(f"串流開播等待逾時，改寬鬆條件（have_voice={conn.client_have_voice}，"
+                    f"asr_audio={bool(getattr(conn, 'asr_audio', None))}，speaking={conn.client_is_speaking}）")
+        try:
+            quiet = await asyncio.wait_for(_wait_quiet(conn, STREAM_START_IDLE, turn, loose=True),
+                                           STREAM_RESUME_MAX_WAIT)
+        except asyncio.TimeoutError:
+            quiet = False
     if not quiet:
+        log.warning("串流未開播：使用者已開新一輪對話或等不到安靜")
         library_stream.SESSIONS.pop(session.sid, None)
         return "superseded"
     if await _send_stream(conn, session):

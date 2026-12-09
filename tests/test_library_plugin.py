@@ -590,3 +590,15 @@ async def test_next_page_timeout_fallback(runtime, monkeypatch, stay_anchor, out
     else:
         page = await mx._next_page(c, "device")
         assert (page is None) if outcome == "closed" else page["anchor"] == "a1"
+
+
+def test_quiet_loose_ignores_stuck_mic_flags(runtime, monkeypatch):
+    # 百問頁 hold-through 聆聽時收音旗標可能一直亮：嚴格條件等不到，寬鬆條件只看說話中與最後一則對話
+    _, plugin, conn, _ = runtime
+    monkeypatch.setattr(plugin.reader, "_playback_idle", lambda c: True)
+    conn.client_is_speaking, conn.client_have_voice, conn.asr_audio = False, True, [b"x"]
+    conn.dialogue = types.SimpleNamespace(dialogue=[types.SimpleNamespace(role="assistant")])
+    assert not plugin._quiet(conn)
+    assert plugin._quiet(conn, loose=True)
+    conn.dialogue.dialogue.append(types.SimpleNamespace(role="user"))
+    assert not plugin._quiet(conn, loose=True)
