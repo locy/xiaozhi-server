@@ -625,3 +625,33 @@ async def test_book_auto_chapters_setting(runtime):
     assert not second.auto_next and "已連續念了2章" in second.segments[-1][0]
     for s in (first, second):
         library_stream.SESSIONS.pop(s.sid, None)
+
+
+@pytest.mark.asyncio
+async def test_continue_by_key_v6(runtime, monkeypatch):
+    """v6 BOOT 雙擊：書依 sid → 裝置最近串流 → 最近進度；從進度續、本輪從 1 算；閱讀畫面同一本才 show。"""
+    mx, p, c, spoken = runtime
+    monkeypatch.setattr(p.library_stream, "SESSIONS", {})
+    monkeypatch.setattr(p.library_stream, "ENDED", {})
+    lib = p._library()
+    book = next(b for b in lib.books() if b["chapter_count"] >= 3)
+    assert await p._continue("dev-9") is None  # 沒有串流、沒有進度
+    src = source.LibrarySource(lib, book)
+    src.goto(2)
+    mx.STORE.put(book["id"], {"book_title": book["title"], "chapter": src.chapters[2]["title"], "chapter_index": 2,
+                              "anchor": "l1/2/0", "skip": 0, "sentence": ""})
+    # server 重啟後：沒有串流紀錄，用最近寫過的進度
+    new, show = await p._continue("dev-9", "")
+    assert new.chapter_index == 2 and new.round_n == 1 and new.device_id == "dev-9" and not show
+    # 裝置最近一條串流（本輪已第 3 章）：同一本、本輪歸零；閱讀畫面是這本就 show
+    new.round_n = 3
+    p.library_stream.ENDED[new.sid] = p.library_stream.SESSIONS.pop(new.sid)
+    again, show = await p._continue("dev-9", lib.to_trad(book["title"]))
+    assert again.book["book_id"] == book["id"] and again.round_n == 1 and show
+    assert not (await p._continue("dev-9", "別本書"))[1]
+    # 對話後自動接續還在等：按鍵開了新串流就作廢
+    waiting = asyncio.ensure_future(asyncio.sleep(10))
+    p._WATCH["dev-9"] = waiting
+    await p._continue("dev-9")
+    await asyncio.sleep(0)
+    assert waiting.cancelled()

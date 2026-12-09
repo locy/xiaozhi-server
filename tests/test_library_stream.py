@@ -301,3 +301,32 @@ def test_device_settings(tmp_path):
     store.put_setting("dev", "auto_chapters", "3")
     store.put_setting("dev", "auto_chapters", "0")
     assert store.get_setting("dev", "auto_chapters") == "0" and store.get_setting("other", "auto_chapters") is None
+
+
+async def test_continue_v6(client, tmp_path, monkeypatch):
+    """v6：BOOT 雙擊繼續念。端點只做驗證與回應，選書交給插件登記的 CONTINUE。"""
+    s, _ = make(tmp_path)
+    calls = []
+
+    async def cont(device, reading, sid, offline):
+        calls.append((device, reading, sid, offline))
+        return None if device == "none" else (s, reading == "測試書")
+
+    monkeypatch.setattr(ls, "CONTINUE", None)
+    assert (await client.post("/v1/library/continue", json={"device_id": "A"})).status == 503
+    monkeypatch.setattr(ls, "CONTINUE", cont)
+    for bad in ({}, {"device_id": 1}, {"device_id": "A", "reading": 2}, {"device_id": "A", "offline": "x"}):
+        resp = await client.post("/v1/library/continue", json=bad)
+        assert resp.status == 422 and (await resp.json())["error"]["code"] == "INVALID_BODY"
+    resp = await client.post("/v1/library/continue", json={"device_id": "none"})
+    assert resp.status == 404 and (await resp.json())["error"]["code"] == "NO_RECENT_BOOK"
+    resp = await client.post("/v1/library/continue", json={"device_id": "AA:BB", "reading": "測試書", "sid": "x1",
+                                                          "offline": {"title": "測試書", "number": 1, "ratio": 0.5}})
+    data = (await resp.json())["data"]
+    assert resp.status == 200 and data["show"] is True and data["url"].endswith(f"/v1/library/stream/{s.sid}.mp3")
+    assert data["title"] == "測試書" and data["chapter"] == "第一章 開始"
+    assert calls[-1] == ("aa:bb", "測試書", "x1", {"title": "測試書", "number": 1, "ratio": 0.5})
+    # 裝置 id 也可放在 Device-Id 標頭（同 OTA）
+    resp = await client.post("/v1/library/continue", headers={"Device-Id": "CC"})
+    assert resp.status == 200 and (await resp.json())["data"]["show"] is False and calls[-1][0] == "cc"
+    ls.SESSIONS.pop(s.sid, None)

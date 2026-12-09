@@ -115,6 +115,10 @@ class Session:
         return self.marks[i][1] if i >= 0 else self.first
 
 
+# v6：BOOT 雙擊繼續念。插件登記 async (device_id, reading, sid, offline) -> (Session, show) | None；
+# None＝這台裝置沒有可續的書。放在插件是因為建 session 要用插件的書庫與自動接續設定
+CONTINUE: Optional[Callable[..., Awaitable[Optional[tuple]]]] = None
+
 SESSIONS: dict[str, Session] = {}
 ENDED: dict[str, Session] = {}  # stop 過的 session，供 resume 換新串流
 _DEVICES: "weakref.WeakValueDictionary[str, object]" = weakref.WeakValueDictionary()
@@ -446,8 +450,42 @@ async def handle_resume(request: web.Request) -> web.StreamResponse:
                "chapter": to_traditional(new.chapter)})
 
 
+async def handle_continue(request: web.Request) -> web.StreamResponse:
+    """v6：裝置 BOOT 雙擊＝說「繼續念」。body {"device_id", "reading"?, "sid"?, "offline"?}：
+    sid＝裝置上一條串流（有就續那本，同空 body resume）；沒有就續這台裝置最近念的書（server 重啟後用最近寫過的進度）。
+    reading＝裝置閱讀畫面開著的書名，與要念的書相同時回 show=true（裝置跟讀）。offline＝離線改播 SD 的位置（同 P3）。
+    本輪連續章數從 1 算（使用者主動開始）。"""
+    if not _is_internal(request.remote):
+        return error(403, "FORBIDDEN", "書庫只開放內網存取")
+    _purge()
+    try:
+        raw = await request.text()
+        body = json.loads(raw) if raw.strip() else {}
+        device = body.get("device_id") or request.headers.get("Device-Id") or ""
+        reading, sid, offline = body.get("reading") or "", body.get("sid") or "", body.get("offline")
+        if not isinstance(device, str) or not device.strip() or not isinstance(reading, str) \
+                or not isinstance(sid, str) or not (offline is None or isinstance(offline, dict)):
+            raise ValueError
+    except (ValueError, AttributeError, json.JSONDecodeError):
+        return error(422, "INVALID_BODY", "需要 {\"device_id\": 字串, \"reading\"?: 字串, \"sid\"?: 字串, \"offline\"?: 物件}")
+    if CONTINUE is None:
+        return error(503, "LIBRARY_UNAVAILABLE", "書庫朗讀尚未啟用")
+    try:
+        result = await CONTINUE(device.strip().lower(), reading, sid, offline)
+    except (OSError, ValueError, IndexError) as e:
+        return error(409, "BOOK_UNAVAILABLE", str(e))
+    if result is None:
+        return error(404, "NO_RECENT_BOOK", "還沒有念過的書，請用語音說要念哪本")
+    new, show = result
+    log.info(f"裝置 {device[-5:]} 按鍵繼續念 → {_short(new.sid)}：《{new.book.get('book_title', '')}》{new.chapter}"
+             f"{'，閱讀畫面跟讀' if show else ''}")
+    return ok({"url": stream_url(f"http://{request.host}", new), "title": to_traditional(new.book.get("book_title", "")),
+               "chapter": to_traditional(new.chapter), "show": bool(show)})
+
+
 def routes() -> list[web.RouteDef]:
     return [web.get("/v1/library/stream/{sid}.mp3", handle_stream),
             web.post("/v1/library/stream/{sid}/stop", handle_stop),
             web.post("/v1/library/stream/{sid}/resume", handle_resume),
-            web.post("/v1/library/stream/{sid}/position", handle_position)]
+            web.post("/v1/library/stream/{sid}/position", handle_position),
+            web.post("/v1/library/continue", handle_continue)]

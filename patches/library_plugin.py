@@ -211,11 +211,12 @@ async def _wait_quiet(conn, seconds, turn=None, loose=False):
             return True
 
 
-def _new_session(conn, library, book, source):
+def _new_session(conn, library, book, source, device=None):
     """從 source 目前位置建串流 session；restart 讓續播／自動接續能從進度或指定章再開一條。
-    session.show＝開閱讀畫面跟讀；自動接續開的新 session 沿用同一個設定（opts 共用）。"""
+    session.show＝開閱讀畫面跟讀；自動接續開的新 session 沿用同一個設定（opts 共用）。
+    conn 可為 None（v6 按鍵繼續念走 HTTP，沒有對話連線），此時用 device 當裝置 key。"""
     synth = library_stream.synth_for(getattr(conn, "tts", None))
-    device = _device_key(conn)
+    device = device or _device_key(conn)
     opts = {"show": False}
 
     def build(src, round_n=1):
@@ -428,6 +429,11 @@ async def _import_offline(conn, library, book):
     except Exception as error:  # 裝置逾時：照 server 進度續聽
         log.warning(f"讀取裝置離線進度失敗: {error!r}")
         return False
+    return await _apply_offline(library, book, offline, log)
+
+
+async def _apply_offline(library, book, offline, log):
+    """離線位置（{"title","number","ratio"}）是這本書的就換算成句首寫進度；回傳是否寫入。"""
     if not isinstance(offline, dict) or offline.get("title") != reader.to_traditional(book["title"]):
         return False
     try:
@@ -538,9 +544,45 @@ def _current_book(conn):
     book = getattr(conn, "reader_book", None)
     if book:
         return book
-    key = _device_key(conn)
+    last = _device_last_session(_device_key(conn))
+    return dict(last.book) if last else None
+
+
+def _device_last_session(key):
     mine = [s for s in [*library_stream.SESSIONS.values(), *library_stream.ENDED.values()] if s.device_id == key]
-    return dict(max(mine, key=lambda s: s.created).book) if mine else None
+    return max(mine, key=lambda s: s.created) if mine else None
+
+
+async def _continue(device, reading="", sid="", offline=None):
+    """v6 BOOT 雙擊＝「繼續念」（library_stream.handle_continue 呼叫）。書：裝置帶來的上一條串流 sid →
+    這台裝置最近一條串流 → 最近寫過的進度（server 重啟後）。從進度續（先念章名），本輪章數從 1 算。
+    回傳 (session, show)；show＝裝置閱讀畫面開的就是這本（簡繁不分、部分比對同 _select_device_book）。"""
+    library = _library()
+    await asyncio.to_thread(library.refresh)
+    old = library_stream.ENDED.get(sid) or library_stream.SESSIONS.get(sid) if sid else None
+    old = old or _device_last_session(device)
+    if old is not None:
+        book = library.book(old.book["book_id"])
+    else:
+        rec = await asyncio.to_thread(reader.STORE.latest)
+        book = library.book(rec["book_id"]) if rec else None
+    if book is None:
+        return None
+    _cancel_watch(device)  # 對話後自動接續等著開的串流作廢，不然會開兩條
+    await _apply_offline(library, book, offline, library_stream.log)
+    await asyncio.to_thread(library_stream.settle, book["id"])
+    source = await asyncio.to_thread(LibrarySource, library, book)
+    await asyncio.to_thread(source.start, None, True)
+    session = _new_session(library_stream.live_conn(device), library, book, source, device)
+
+    def key(s):
+        return normalize_key(s, library.to_trad)
+
+    want, have = key(book["title"]), key(reading)
+    return session, bool(have and want and (have == want or have in want or want in have))
+
+
+library_stream.CONTINUE = _continue
 
 
 @register_function("book_control", _description("book_control",

@@ -181,6 +181,17 @@ class ProgressStore:
                 conn.close()
         return dict(row) if row else None
 
+    def latest(self) -> Optional[dict]:
+        """最近寫過進度的一本（不分裝置；v6 BOOT 雙擊繼續念在 server 重啟、沒有串流紀錄時用）。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute("SELECT * FROM listen_progress ORDER BY updated_at DESC LIMIT 1").fetchone()
+            finally:
+                conn.close()
+        return dict(row) if row else None
+
     def put(self, book_id: str, record: dict) -> None:
         values = [record.get(c) for c in self.COLUMNS]
         values = [
