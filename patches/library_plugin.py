@@ -431,6 +431,8 @@ async def play_book(conn, title=None, chapter=None, resume=True, background=Fals
                        "candidates": [_summary(library, b) for b in books[:3]]})
     if chapter is None and resume and _stream_capable(conn):
         await _import_offline(conn, library, books[0])
+    if resume:
+        await asyncio.to_thread(library_stream.settle, books[0]["id"])
     try:
         source = await asyncio.to_thread(LibrarySource, library, books[0])
         page = await asyncio.to_thread(source.start, chapter, resume)

@@ -115,6 +115,24 @@ async def test_stop_end_moves_to_next_chapter(client, tmp_path):
     assert rec["anchor"] == "l1/1/0" and rec["chapter"] == "第二章 續"
 
 
+async def test_stop_error_at_end_counts_as_finished(client, tmp_path):
+    # 裝置讀到結尾卻回報 error：played 已到送出總量附近，仍視為念完
+    s, store = make(tmp_path)
+    await (await client.get(f"/v1/library/stream/{s.sid}.mp3")).read()
+    await client.post(f"/v1/library/stream/{s.sid}/stop", json={"played_bytes": s.sent - 100, "reason": "error"})
+    assert store.get("b1")["anchor"] == "l1/1/0"
+
+
+async def test_settle_finishes_unreported_stream(client, tmp_path):
+    # 整章送完、裝置沒回報 stop，使用者馬上說「繼續」：開新串流前先結案，進度指向下一章
+    s, store = make(tmp_path)
+    await (await client.get(f"/v1/library/stream/{s.sid}.mp3")).read()
+    assert s.sent_done and not s.stopped
+    ls.settle("b1")
+    assert s.stopped and s.sid not in ls.SESSIONS
+    assert store.get("b1")["anchor"] == "l1/1/0"
+
+
 async def test_stream_header_start_ratio_from_resume_offset(client, tmp_path):
     off = TEXT.index("最後")
     s, _ = make(tmp_path, off)

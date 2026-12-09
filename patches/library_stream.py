@@ -68,6 +68,7 @@ class Session:
     claimed: bool = False
     complete: bool = False
     stopped: bool = False
+    sent_done: bool = False  # GET 已結束（送完或中斷）
     sent: int = 0
     marks: list = field(default_factory=list)  # [(句子音訊在 body 的起點 byte, 進度紀錄)]
     first: Optional[dict] = None
@@ -226,12 +227,35 @@ def write_progress(session: Session, rec: Optional[dict]) -> None:
         session.store.put(rec["book_id"], rec)
 
 
+END_MARGIN = 48000 // 8 * 2  # played 距離送出總量 2 秒內＝整章已播完
+
+
+def _fallback_record(session: Session) -> Optional[dict]:
+    """裝置沒回報 stop 時的進度：整章送完就當念完（指向下一章開頭），否則用「已送出 − 緩衝上限」估算。"""
+    if session.complete and session.next_chapter:
+        return session.next_chapter
+    return session.record_at(max(0, session.sent - DEVICE_BUFFER))
+
+
+def settle(book_id: str) -> None:
+    """同一本書要開新串流前，先把「已送完、裝置還沒回報 stop」的舊串流結案。
+    2026-12-09 實機：第九章送完後裝置沒回報 end，使用者說「繼續」時進度還停在第九章，又從第九章開始念。"""
+    for session in list(SESSIONS.values()):
+        if session.book["book_id"] == book_id and session.sent_done and not session.stopped:
+            session.stopped = True
+            SESSIONS.pop(session.sid, None)
+            ENDED[session.sid] = session
+            rec = _fallback_record(session)
+            write_progress(session, rec)
+            log.warning(f"串流 {_short(session.sid)} 開新串流前結案（裝置未回報 stop）：{rec and rec['sentence']}")
+
+
 async def _no_stop_fallback(session: Session) -> None:
     await asyncio.sleep(NO_STOP_GRACE)
     if session.sid in SESSIONS and not session.stopped:
         session.stopped = True
         SESSIONS.pop(session.sid, None)
-        rec = session.record_at(max(0, session.sent - DEVICE_BUFFER))
+        rec = _fallback_record(session)
         ENDED[session.sid] = session
         log.warning(f"串流 {_short(session.sid)} 裝置未回報 stop，以估算位置記進度：{rec and rec['sentence']}")
         try:
@@ -300,6 +324,7 @@ async def handle_stream(request: web.Request) -> web.StreamResponse:
     finally:
         for task in pending:
             task.cancel()
+        session.sent_done = True
         if session.sid in SESSIONS and not session.stopped:
             asyncio.ensure_future(_no_stop_fallback(session))
     return resp
@@ -322,8 +347,10 @@ async def handle_stop(request: web.Request) -> web.StreamResponse:
     SESSIONS.pop(sid, None)
     session.stopped = True
     # 只有整章真的送完才算念完；合成失敗提早結束的串流照位元組記
-    rec = session.next_chapter if reason == "end" and session.complete and session.next_chapter \
-        else session.record_at(played)
+    # 只有整章真的送完才算念完；裝置回 error（讀到結尾判斷失敗、停滯）但其實播到結尾（差距 < END_MARGIN）也算。
+    # pause 不放寬：使用者在最後兩秒暫停，續聽仍重念那一句
+    finished = session.complete and (reason == "end" or (reason == "error" and played >= session.sent - END_MARGIN))
+    rec = session.next_chapter if finished and session.next_chapter else session.record_at(played)
     await asyncio.to_thread(write_progress, session, rec)
     log.info(f"串流 {_short(sid)} stop（{reason}，{played} bytes）→ {rec and (rec['chapter'], rec['sentence'])}")
     _finish(session, reason)
