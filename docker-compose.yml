@@ -1,0 +1,23 @@
+# Docker安装Server
+
+version: '3'
+services:
+  xiaozhi-esp32-server:
+    # 原本直接拉 image，現在本地疊一層 Dockerfile 加繁簡轉換 patch，所以改成 build
+    build: .
+    image: xiaozhi-esp32-server:local-trad
+    container_name: xiaozhi-esp32-server
+    restart: always
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - TZ=Asia/Taipei
+    # 用 host 網路，才能直接連到 host 上 127.0.0.1:8080 的 llama-server（它只綁 loopback）
+    network_mode: host
+    volumes:
+      # 配置文件目录
+      - ./data:/opt/xiaozhi-esp32-server/data
+      # server log 存主機，重建容器不再遺失（log_dir 在 data/.config.yaml 指到 logs；loguru 10 MB 輪替、留 30 天）
+      - ./logs:/opt/xiaozhi-esp32-server/logs
+      # 模型文件挂接，很重要
+      - ./models/SenseVoiceSmall/model.pt:/opt/xiaozhi-esp32-server/models/SenseVoiceSmall/model.pt
