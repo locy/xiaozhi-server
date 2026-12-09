@@ -214,3 +214,41 @@ async def test_position_interpolates_within_sentence(client, tmp_path):
     assert await ratio(b1) == round(r1["skip"] / total, 4)
     assert (await client.post(f"/v1/library/stream/{s.sid}/position", json={"played_bytes": -1})).status == 422
     assert (await client.post("/v1/library/stream/deadbeef/position", json={"played_bytes": 1})).status == 404
+
+
+async def test_resume_chapter_delta(client, tmp_path):
+    """v4：實體鍵換章，resume 帶 chapter_delta 以舊串流那一章 ±1 開章首；超出範圍 409。"""
+    asked = []
+
+    def with_restart(s):
+        async def restart(chapter_index=None):
+            asked.append(chapter_index)
+            index = s.chapter_index if chapter_index is None else chapter_index
+            return ls.create_session(BOOK, index, f"第{index + 1}章", TEXT, 0, s.store, None, fake_synth)
+        s.restart = restart
+        return s
+
+    s = with_restart(make(tmp_path)[0])  # 第 0 章，有下一章
+    # 播放中就換章：舊串流不動，由裝置拿到新 url 後自己 stop(reason=switch)
+    resp = await client.post(f"/v1/library/stream/{s.sid}/resume", json={"chapter_delta": 1})
+    assert resp.status == 200 and asked == [1] and (await resp.json())["data"]["chapter"] == "第2章"
+    assert s.sid in ls.SESSIONS and not s.stopped
+    assert (await client.post(f"/v1/library/stream/{s.sid}/stop", json={"played_bytes": 0, "reason": "switch"})).status == 200
+    # 空 body（舊韌體）＝v2 續播
+    resp = await client.post(f"/v1/library/stream/{s.sid}/resume", data=b"")
+    assert resp.status == 200 and asked[-1] is None
+    # 第 0 章沒有上一章
+    resp = await client.post(f"/v1/library/stream/{s.sid}/resume", json={"chapter_delta": -1})
+    assert resp.status == 409 and (await resp.json())["error"]["code"] == "NO_PREV_CHAPTER"
+    # 最後一章沒有下一章
+    last = with_restart(make(tmp_path, nxt=None)[0])
+    resp = await client.post(f"/v1/library/stream/{last.sid}/resume", json={"chapter_delta": 1})
+    assert resp.status == 409 and (await resp.json())["error"]["code"] == "NO_NEXT_CHAPTER"
+    assert last.sid in ls.SESSIONS  # 拒絕時不動舊串流
+    # 上一章：以舊串流那一章為準
+    mid = with_restart(ls.create_session(BOOK, 3, "第4章", TEXT, 0, s.store, "第5章", fake_synth))
+    await client.post(f"/v1/library/stream/{mid.sid}/stop", json={"played_bytes": 0, "reason": "switch"})
+    resp = await client.post(f"/v1/library/stream/{mid.sid}/resume", json={"chapter_delta": -1})
+    assert resp.status == 200 and asked[-1] == 2
+    for bad in ({"chapter_delta": 2}, {"chapter_delta": True}, [1], "x"):
+        assert (await client.post(f"/v1/library/stream/{mid.sid}/resume", json=bad)).status == 422

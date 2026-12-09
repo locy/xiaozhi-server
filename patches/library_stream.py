@@ -4,6 +4,7 @@
 - POST /v1/library/stream/{sid}/stop {"played_bytes", "reason"}：位元組換算成「最後一句已開始播放的句子」寫進度。
 - POST /v1/library/stream/{sid}/position {"played_bytes"}（v3）：閱讀畫面跟讀用，回目前章序號與章內字元比例，不寫進度。
 - POST /v1/library/stream/{sid}/resume（v2）：裝置播放頁按「播放」，用用過的 sid 換一條從進度開始的新串流。
+- resume 可帶 {"chapter_delta": 1|-1}（v4）：實體鍵換章，以舊串流那一章為準開下一章／上一章章首。
 - P3：GET 回應標頭帶 X-Chapter-Number／X-Start-Ratio（萬分比）／X-Chapter-Chars，stop 回應帶 number／ratio／chapter，
   讓裝置存一份「章號＋章內字元比例」，server 連不上時改播 SD 上 make audiobook 的同一章。
 sid 為一次性憑證（32 hex、30 分鐘過期、只允許一條連線）；log 只印前 6 碼。
@@ -380,16 +381,32 @@ def stream_url(base: str, session: Session) -> str:
 
 
 async def handle_resume(request: web.Request) -> web.StreamResponse:
-    """v2：用用過的 sid 換新串流（從 server 進度開始，先念章名）。裝置拿回的 url 直接播。"""
+    """v2：用用過的 sid 換新串流（從 server 進度開始，先念章名）。裝置拿回的 url 直接播。
+    v4：body 可帶 {"chapter_delta": 1|-1}，以舊串流那一章為準換到下一章／上一章章首（實體鍵換章）；
+    超出範圍回 409 NO_NEXT_CHAPTER／NO_PREV_CHAPTER。舊串流這裡不動：裝置拿到新 url 後自己 stop(reason=switch)，
+    被 409 拒絕時舊串流照常播（最後一章再按下一章不會斷音）。"""
     if not _is_internal(request.remote):
         return error(403, "FORBIDDEN", "書庫只開放內網存取")
     _purge()
     sid = request.match_info["sid"]
+    delta = 0
+    raw = await request.text()  # 舊韌體送空 body（Content-Length 0）
+    if raw.strip():
+        try:
+            delta = json.loads(raw).get("chapter_delta", 0)
+            if delta not in (0, 1, -1) or isinstance(delta, bool):
+                raise ValueError
+        except (ValueError, AttributeError, json.JSONDecodeError):
+            return error(422, "INVALID_BODY", "需要 {\"chapter_delta\": 1|-1}（或空 body）")
     old = ENDED.get(sid) or SESSIONS.get(sid)
     if old is None or old.restart is None:
         return error(404, "STREAM_NOT_FOUND", "串流不存在或已過期，請用語音重新開始")
+    if delta == 1 and old.next_chapter is None:
+        return error(409, "NO_NEXT_CHAPTER", "已經是最後一章")
+    if delta == -1 and old.chapter_index <= 0:
+        return error(409, "NO_PREV_CHAPTER", "已經是第一章")
     try:
-        new = await old.restart()
+        new = await (old.restart(old.chapter_index + delta) if delta else old.restart())
     except (OSError, ValueError, IndexError) as e:
         return error(409, "BOOK_UNAVAILABLE", str(e))
     if new is None:
