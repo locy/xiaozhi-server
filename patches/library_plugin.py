@@ -1,6 +1,7 @@
 """語音書庫工具；正文直接交給 TTS，不交由 LLM 摘要。"""
 import asyncio
 import json
+import sqlite3
 import time
 from pathlib import Path
 
@@ -217,17 +218,18 @@ def _new_session(conn, library, book, source):
     device = _device_key(conn)
     opts = {"show": False}
 
-    def build(src):
+    def build(src, round_n=1):
         chapters = src.chapters
         nxt = chapters[src.index + 1]["title"] if src.index + 1 < len(chapters) else None
         session = library_stream.create_session(
             {"book_id": book["id"], "book_title": book["title"]}, src.index, chapters[src.index]["title"],
-            src.text, src.offset, reader.STORE, nxt, synth)
+            src.text, src.offset, reader.STORE, nxt, synth, round_n, _auto_chapters(device))
         session.device_id, session.restart, session.on_stop = device, restart, _on_stop
         session.opts, session.library = opts, library
         return session
 
-    async def restart(chapter_index=None):
+    async def restart(chapter_index=None, round_n=1):
+        """round_n：本輪第幾章（v5 章末自動接續 +1、對話搶占後接續沿用；使用者主動開始＝1）。"""
         if library.book(book["id"]) is None:
             return None
         src = await asyncio.to_thread(LibrarySource, library, book)
@@ -235,7 +237,7 @@ def _new_session(conn, library, book, source):
             await asyncio.to_thread(src.start, None, True)
         else:
             await asyncio.to_thread(src.goto, chapter_index)
-        return build(src)
+        return build(src, round_n)
 
     return build(source)
 
@@ -349,10 +351,55 @@ async def _resume_after_talk(session):
         conn.logger.bind(tag=__name__).warning("同一章剛自動接續過又被打斷，這次不接（說「繼續念」可續聽）")
         return "capped"
     _AUTO_RESUMED[session.device_id] = (*here, time.monotonic())
-    new = await session.restart()
+    new = await session.restart(round_n=session.round_n)  # 被對話打斷不算新的一輪
     if new is None:
         return "gone"
     return "resumed" if await _send_stream(conn, new) else "failed"
+
+
+AUTO_CHAPTERS_KEY = "auto_chapters"
+AUTO_CHAPTERS_MAX = 50
+
+
+def _auto_chapters(device):
+    """v5：裝置設定「一輪最多連續念幾章」，0＝一直念；沒設過或讀不到用預設 5。"""
+    try:
+        value = reader.STORE.get_setting(device, AUTO_CHAPTERS_KEY)
+        return min(AUTO_CHAPTERS_MAX, max(0, int(value))) if value is not None else library_stream.DEFAULT_AUTO_CHAPTERS
+    except (ValueError, OSError, sqlite3.Error) as e:
+        library_stream.log.warning(f"讀取 auto_chapters 失敗，用預設：{e!r}")
+        return library_stream.DEFAULT_AUTO_CHAPTERS
+
+
+def _auto_chapters_text(n):
+    if n == 0:
+        return "念完一章會自動接下一章，一直念下去，要停請說暫停"
+    if n == 1:
+        return "每次只念一章，念完就停"
+    return f"每次最多連續念{n}章，念完就停"
+
+
+@register_function("book_auto_chapters", _description("book_auto_chapters",
+                   "設定書庫朗讀念完一章後要不要自動接著念下一章（記在這台裝置）。"
+                   "『一直念』『一直念下去』『念到我說停』→chapters=0；『連續念三章』『一次念五章』→chapters=3／5；"
+                   "『念完這章就停』『一次只念一章』『不要自動接下一章』→chapters=1；"
+                   "『現在設定是什麼』『會連續念幾章』→不帶 chapters，只查詢。",
+                   {"chapters": {"type": "integer", "minimum": 0, "maximum": AUTO_CHAPTERS_MAX,
+                                 "description": "0＝一直念；N＝每次開始念起最多連續念 N 章；省略＝查詢目前設定"}}),
+                   ToolType.SYSTEM_CTL)
+async def book_auto_chapters(conn, chapters=None):
+    device = _device_key(conn)
+    if chapters is None:
+        n = await asyncio.to_thread(_auto_chapters, device)
+        return ActionResponse(Action.RESPONSE, response=f"目前設定是{_auto_chapters_text(n)}。")
+    try:
+        n = int(chapters)
+        if not 0 <= n <= AUTO_CHAPTERS_MAX:
+            raise ValueError
+    except (TypeError, ValueError):
+        return _reply({"message": f"章數要是 0 到 {AUTO_CHAPTERS_MAX}，0 代表一直念。"})
+    await asyncio.to_thread(reader.STORE.put_setting, device, AUTO_CHAPTERS_KEY, str(n))
+    return ActionResponse(Action.RESPONSE, response=f"好，之後{_auto_chapters_text(n)}。")
 
 
 def _offline_record(source, number, ratio):

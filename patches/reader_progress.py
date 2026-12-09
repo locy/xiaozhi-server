@@ -158,6 +158,16 @@ class ProgressStore:
                         updated_at TEXT NOT NULL
                     )"""
                 )
+                # 依裝置記的設定（v5：auto_chapters）；key＝裝置 id 小寫
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS device_settings (
+                        device_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (device_id, key)
+                    )"""
+                )
             self._ready = True
         return conn
 
@@ -195,6 +205,30 @@ class ProgressStore:
                              chapter=excluded.chapter, anchor=excluded.anchor, skip=excluded.skip,
                              sentence=excluded.sentence, updated_at=excluded.updated_at""",
                         (book_id, *values, now),
+                    )
+            finally:
+                conn.close()
+
+    def get_setting(self, device_id: str, key: str) -> Optional[str]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT value FROM device_settings WHERE device_id = ? AND key = ?",
+                                   (device_id, key)).fetchone()
+            finally:
+                conn.close()
+        return row[0] if row else None
+
+    def put_setting(self, device_id: str, key: str, value: str) -> None:
+        now = datetime.now(TZ).isoformat(timespec="seconds")
+        with self._lock:
+            conn = self._connect()
+            try:
+                with conn:  # transaction：成功 commit，例外 rollback
+                    conn.execute(
+                        """INSERT INTO device_settings (device_id, key, value, updated_at) VALUES (?, ?, ?, ?)
+                           ON CONFLICT(device_id, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+                        (device_id, key, value, now),
                     )
             finally:
                 conn.close()

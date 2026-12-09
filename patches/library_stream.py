@@ -5,6 +5,8 @@
 - POST /v1/library/stream/{sid}/position {"played_bytes"}（v3）：閱讀畫面跟讀用，回目前章序號與章內字元比例，不寫進度。
 - POST /v1/library/stream/{sid}/resume（v2）：裝置播放頁按「播放」，用用過的 sid 換一條從進度開始的新串流。
 - resume 可帶 {"chapter_delta": 1|-1}（v4）：實體鍵換章，以舊串流那一章為準開下一章／上一章章首。
+- resume 可帶 {"chapter_delta": 1, "reason": "auto"}（v5）：裝置章末自動接續；依裝置設定 auto_chapters
+  （0＝一直念、N＝一輪最多 N 章，預設 5）與本輪已念章數決定，到上限回 409 AUTO_LIMIT。
 - P3：GET 回應標頭帶 X-Chapter-Number／X-Start-Ratio（萬分比）／X-Chapter-Chars，stop 回應帶 number／ratio／chapter，
   讓裝置存一份「章號＋章內字元比例」，server 連不上時改播 SD 上 make audiobook 的同一章。
 sid 為一次性憑證（32 hex、30 分鐘過期、只允許一條連線）；log 只印前 6 碼。
@@ -46,6 +48,7 @@ FRAME_MS = 24
 NO_STOP_GRACE = 60  # 串流送完後等裝置回報 stop 的秒數；逾時改用「已送出 − 緩衝上限」估算
 DEVICE_BUFFER = 48000 // 8 * 10  # 估算用：裝置最多緩衝 10 秒
 REASONS = {"pause", "preempt", "switch", "end", "error"}
+DEFAULT_AUTO_CHAPTERS = 5  # v5：一輪最多連續念幾章（0＝一直念）
 DEFAULT_VOICE = "zh-TW-HsiaoChenNeural"
 
 Synth = Callable[[str], Awaitable[bytes]]
@@ -80,6 +83,8 @@ class Session:
     on_stop: Optional[Callable[["Session", str], None]] = None
     head: int = 0  # P3：起點前的非空白字數（skip 是從起點算的）
     total: int = 0  # 全章非空白字數
+    round_n: int = 1  # v5：本輪（使用者主動開始念起）的第幾章
+    auto_next: bool = False  # v5：章末可自動接下一章（建 session 時依設定決定，章末語也照它念）
 
     def __post_init__(self) -> None:
         self.first = next((r for _, r in self.segments if r), None)
@@ -165,25 +170,40 @@ def build_segments(text: str, offset: int, base: dict, title: str) -> list:
     return segments
 
 
+def auto_continues(auto_chapters: int, round_n: int) -> bool:
+    """v5：本輪第 round_n 章念完後要不要自動接下一章（auto_chapters 0＝一直念）。"""
+    return auto_chapters == 0 or round_n < auto_chapters
+
+
 def create_session(book: dict, chapter_index: int, chapter: str, text: str, offset: int, store,
-                   next_chapter_title: Optional[str] = None, synth: Optional[Synth] = None) -> Session:
-    """建立串流 session；next_chapter_title 為 None 表示全書最後一章。"""
+                   next_chapter_title: Optional[str] = None, synth: Optional[Synth] = None,
+                   round_n: int = 1, auto_chapters: Optional[int] = None) -> Session:
+    """建立串流 session；next_chapter_title 為 None 表示全書最後一章。
+    auto_chapters 為 None＝不自動接續（舊行為，章末請使用者說繼續念）。"""
     _purge()
     base = {**book, "chapter": chapter, "chapter_index": chapter_index, "anchor": f"l1/{chapter_index}/{offset}"}
     segments = build_segments(text, offset, base, chapter)
     done = to_traditional(chapter or "這一章")
+    auto_next = False
     if next_chapter_title is None:
         tail_msg = f"{done}念完了，全書結束。"
         nxt = None
     else:
-        tail_msg = f"{done}念完了。" + (f"下一章是{to_traditional(next_chapter_title)}，" if next_chapter_title else "") \
-            + "要繼續請說繼續念。"
+        auto_next = auto_chapters is not None and auto_continues(auto_chapters, round_n)
+        if auto_next:
+            tail_msg = f"{done}念完了。"  # 裝置會自動接下一章，新串流先念章名
+        elif auto_chapters is not None and round_n > 1:
+            tail_msg = f"{done}念完了。已連續念了{round_n}章，要繼續請說繼續念。"
+        else:
+            tail_msg = f"{done}念完了。" + (f"下一章是{to_traditional(next_chapter_title)}，" if next_chapter_title else "") \
+                + "要繼續請說繼續念。"
         nxt = {**book, "chapter": next_chapter_title, "chapter_index": chapter_index + 1,
                "anchor": f"l1/{chapter_index + 1}/0", "skip": 0, "sentence": ""}
     segments.append((tail_msg, None))
     sid = secrets.token_hex(16)
     SESSIONS[sid] = Session(sid, book, chapter_index, chapter, segments, store, nxt, synth,
-                            head=rp.nonspace_count(text[:offset]), total=rp.nonspace_count(text))
+                            head=rp.nonspace_count(text[:offset]), total=rp.nonspace_count(text),
+                            round_n=round_n, auto_next=auto_next)
     return SESSIONS[sid]
 
 
@@ -384,20 +404,25 @@ async def handle_resume(request: web.Request) -> web.StreamResponse:
     """v2：用用過的 sid 換新串流（從 server 進度開始，先念章名）。裝置拿回的 url 直接播。
     v4：body 可帶 {"chapter_delta": 1|-1}，以舊串流那一章為準換到下一章／上一章章首（實體鍵換章）；
     超出範圍回 409 NO_NEXT_CHAPTER／NO_PREV_CHAPTER。舊串流這裡不動：裝置拿到新 url 後自己 stop(reason=switch)，
-    被 409 拒絕時舊串流照常播（最後一章再按下一章不會斷音）。"""
+    被 409 拒絕時舊串流照常播（最後一章再按下一章不會斷音）。
+    v5：{"chapter_delta": 1, "reason": "auto"}＝章末自動接續，本輪章數 +1；舊串流建立時已決定不接（到上限）回
+    409 AUTO_LIMIT（章末語已念過「已連續念了 N 章」）。其他 resume（reason 省略或 user）本輪從 1 重算。"""
     if not _is_internal(request.remote):
         return error(403, "FORBIDDEN", "書庫只開放內網存取")
     _purge()
     sid = request.match_info["sid"]
-    delta = 0
+    delta, auto = 0, False
     raw = await request.text()  # 舊韌體送空 body（Content-Length 0）
     if raw.strip():
         try:
-            delta = json.loads(raw).get("chapter_delta", 0)
-            if delta not in (0, 1, -1) or isinstance(delta, bool):
+            body = json.loads(raw)
+            delta, reason = body.get("chapter_delta", 0), body.get("reason", "user")
+            if delta not in (0, 1, -1) or isinstance(delta, bool) or reason not in ("user", "auto") \
+                    or (reason == "auto" and delta != 1):
                 raise ValueError
+            auto = reason == "auto"
         except (ValueError, AttributeError, json.JSONDecodeError):
-            return error(422, "INVALID_BODY", "需要 {\"chapter_delta\": 1|-1}（或空 body）")
+            return error(422, "INVALID_BODY", "需要 {\"chapter_delta\": 1|-1, \"reason\": user|auto}（或空 body）")
     old = ENDED.get(sid) or SESSIONS.get(sid)
     if old is None or old.restart is None:
         return error(404, "STREAM_NOT_FOUND", "串流不存在或已過期，請用語音重新開始")
@@ -405,13 +430,18 @@ async def handle_resume(request: web.Request) -> web.StreamResponse:
         return error(409, "NO_NEXT_CHAPTER", "已經是最後一章")
     if delta == -1 and old.chapter_index <= 0:
         return error(409, "NO_PREV_CHAPTER", "已經是第一章")
+    if auto and not old.auto_next:
+        return error(409, "AUTO_LIMIT", f"已連續念了 {old.round_n} 章")
     try:
-        new = await (old.restart(old.chapter_index + delta) if delta else old.restart())
+        if auto:
+            new = await old.restart(old.chapter_index + 1, round_n=old.round_n + 1)
+        else:
+            new = await (old.restart(old.chapter_index + delta) if delta else old.restart())
     except (OSError, ValueError, IndexError) as e:
         return error(409, "BOOK_UNAVAILABLE", str(e))
     if new is None:
         return error(409, "BOOK_UNAVAILABLE", "書庫已沒有這本書")
-    log.info(f"串流 {_short(sid)} 續播 → {_short(new.sid)}：{new.chapter}")
+    log.info(f"串流 {_short(sid)} 續播{'（自動）' if auto else ''} → {_short(new.sid)}：{new.chapter}，本輪第 {new.round_n} 章")
     return ok({"url": stream_url(f"http://{request.host}", new), "title": to_traditional(new.book.get("book_title", "")),
                "chapter": to_traditional(new.chapter)})
 

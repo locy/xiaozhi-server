@@ -602,3 +602,26 @@ def test_quiet_loose_ignores_stuck_mic_flags(runtime, monkeypatch):
     assert plugin._quiet(conn, loose=True)
     conn.dialogue.dialogue.append(types.SimpleNamespace(role="user"))
     assert not plugin._quiet(conn, loose=True)
+
+
+@pytest.mark.asyncio
+async def test_book_auto_chapters_setting(runtime):
+    """v5：語音設定章末自動接續章數，依裝置記在 library.db；新 session 依設定決定章末接不接。"""
+    mx, p, c, spoken = runtime
+    c.device_id = "DEV-1"
+    assert "最多連續念5章" in (await p.book_auto_chapters(c)).response  # 預設 5
+    assert "一直念" in (await p.book_auto_chapters(c, 0)).response
+    assert p._auto_chapters("dev-1") == 0 and mx.STORE.get_setting("dev-1", "auto_chapters") == "0"
+    assert (await p.book_auto_chapters(c, 99)).action == p.Action.REQLLM  # 超出範圍不寫
+    assert "只念一章" in (await p.book_auto_chapters(c, 1)).response
+    await p.book_auto_chapters(c, 2)
+    lib = p._library()
+    book = next(b for b in lib.books() if b["chapter_count"] >= 3)
+    src = source.LibrarySource(lib, book)
+    src.goto(0)
+    first = p._new_session(c, lib, book, src)
+    assert first.round_n == 1 and first.auto_next
+    second = await first.restart(1, round_n=2)
+    assert not second.auto_next and "已連續念了2章" in second.segments[-1][0]
+    for s in (first, second):
+        library_stream.SESSIONS.pop(s.sid, None)

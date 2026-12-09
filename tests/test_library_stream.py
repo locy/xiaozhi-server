@@ -252,3 +252,52 @@ async def test_resume_chapter_delta(client, tmp_path):
     assert resp.status == 200 and asked[-1] == 2
     for bad in ({"chapter_delta": 2}, {"chapter_delta": True}, [1], "x"):
         assert (await client.post(f"/v1/library/stream/{mid.sid}/resume", json=bad)).status == 422
+
+
+async def test_resume_auto_v5(client, tmp_path):
+    """v5：章末自動接續 reason=auto，本輪章數 +1；到上限 409 AUTO_LIMIT；user 的 resume 本輪從 1 重算。"""
+    store = rp.ProgressStore(str(tmp_path / "p.db"))
+    asked = []
+
+    def session(index, round_n=1, limit=3, nxt="下一章"):
+        s = ls.create_session(BOOK, index, f"第{index + 1}章", TEXT, 0, store, nxt, fake_synth, round_n, limit)
+
+        async def restart(chapter_index=None, round_n=1):
+            asked.append((chapter_index, round_n))
+            return session(s.chapter_index if chapter_index is None else chapter_index, round_n, limit)
+        s.restart = restart
+        return s
+
+    first = session(0)
+    assert first.auto_next and first.segments[-1][0] == "第1章念完了。"
+    await client.post(f"/v1/library/stream/{first.sid}/stop", json={"played_bytes": 0, "reason": "end"})
+    resp = await client.post(f"/v1/library/stream/{first.sid}/resume", json={"chapter_delta": 1, "reason": "auto"})
+    assert resp.status == 200 and asked[-1] == (1, 2)
+    second = ls.SESSIONS[(await resp.json())["data"]["url"].rsplit("/", 1)[1].removesuffix(".mp3")]
+    third = await second.restart(2, round_n=3)
+    assert not third.auto_next and "已連續念了3章，要繼續請說繼續念" in third.segments[-1][0]
+    resp = await client.post(f"/v1/library/stream/{third.sid}/resume", json={"chapter_delta": 1, "reason": "auto"})
+    assert resp.status == 409 and (await resp.json())["error"]["code"] == "AUTO_LIMIT"
+    # 使用者雙擊換章：本輪重算
+    resp = await client.post(f"/v1/library/stream/{third.sid}/resume", json={"chapter_delta": 1})
+    assert resp.status == 200 and asked[-1] == (3, 1)
+    # 一直念（0）永遠接；最後一章照書尾；auto 只能 +1
+    forever = session(7, round_n=99, limit=0)
+    assert forever.auto_next
+    last = session(9, limit=0, nxt=None)
+    assert not last.auto_next and "全書結束" in last.segments[-1][0]
+    resp = await client.post(f"/v1/library/stream/{last.sid}/resume", json={"chapter_delta": 1, "reason": "auto"})
+    assert (await resp.json())["error"]["code"] == "NO_NEXT_CHAPTER"
+    for bad in ({"chapter_delta": -1, "reason": "auto"}, {"chapter_delta": 1, "reason": "x"}):
+        assert (await client.post(f"/v1/library/stream/{forever.sid}/resume", json=bad)).status == 422
+    # 不帶 auto_chapters（舊呼叫端）＝不自動接續，章末語照舊
+    old = ls.create_session(BOOK, 0, "第1章", TEXT, 0, store, "第2章", fake_synth)
+    assert not old.auto_next and old.segments[-1][0].endswith("要繼續請說繼續念。")
+
+
+def test_device_settings(tmp_path):
+    store = rp.ProgressStore(str(tmp_path / "p.db"))
+    assert store.get_setting("dev", "auto_chapters") is None
+    store.put_setting("dev", "auto_chapters", "3")
+    store.put_setting("dev", "auto_chapters", "0")
+    assert store.get_setting("dev", "auto_chapters") == "0" and store.get_setting("other", "auto_chapters") is None
